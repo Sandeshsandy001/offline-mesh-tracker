@@ -58,6 +58,7 @@
         <!-- Boot and Package Replacement Listener -->
         <receiver
             android:name=".receiver.BootReceiver"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED"
             android:enabled="true"
             android:exported="true">
             <intent-filter>

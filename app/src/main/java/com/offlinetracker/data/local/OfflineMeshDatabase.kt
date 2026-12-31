@@ -21,7 +21,7 @@ abstract class OfflineMeshDatabase : RoomDatabase() {
 
         fun get(context: Context): OfflineMeshDatabase {
             return INSTANCE ?: synchronized(this) {
-                Room.databaseBuilder(
+                INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext,
                     OfflineMeshDatabase::class.java,
                     "offline_mesh_tracker.db"

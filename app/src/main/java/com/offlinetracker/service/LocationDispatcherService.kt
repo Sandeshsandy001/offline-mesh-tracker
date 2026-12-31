@@ -6,20 +6,26 @@ import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.offlinetracker.data.local.OfflineMeshDatabase
 import com.offlinetracker.protocol.MeshProtocolParser
 import com.offlinetracker.protocol.SmsSender
 import kotlinx.coroutines.*
+import java.util.concurrent.atomic.AtomicInteger
 
 class LocationDispatcherService : Service() {
 
     private val serviceScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val activeRequests = AtomicInteger(0)
     private var wakeLock: PowerManager.WakeLock? = null
 
     companion object {
+        private const val TAG = "LocationDispatcherSvc"
         const val CHANNEL_ID = "offline_tracker_location_channel"
         const val NOTIFICATION_ID = 2001
         const val EXTRA_REPLY_PHONE = "EXTRA_REPLY_PHONE"
@@ -33,12 +39,36 @@ class LocationDispatcherService : Service() {
         super.onCreate()
         acquireWakeLock()
         createNotificationChannel()
-        startForeground(NOTIFICATION_ID, buildSilentNotification())
+        startForegroundSafely()
+    }
+
+    private fun startForegroundSafely() {
+        val notification = buildSilentNotification()
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "startForeground(location) failed, trying without type: ${e.message}")
+            try {
+                startForeground(NOTIFICATION_ID, notification)
+            } catch (fallbackError: Exception) {
+                Log.e(TAG, "startForeground fallback failed: ${fallbackError.message}")
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            cleanupAndStop()
+            if (activeRequests.get() == 0) {
+                cleanupAndStop(startId)
+            }
             return START_NOT_STICKY
         }
 
@@ -51,18 +81,26 @@ class LocationDispatcherService : Service() {
         if (replyPhone.isNullOrBlank() || requesterDevId.isNullOrBlank() ||
             localDevId.isNullOrBlank() || familyId.isNullOrBlank()
         ) {
-            cleanupAndStop()
+            if (activeRequests.get() == 0) {
+                cleanupAndStop(startId)
+            }
             return START_NOT_STICKY
         }
+
+        // Refresh WakeLock deadline for concurrent or queued pings
+        acquireWakeLock()
+        activeRequests.incrementAndGet()
 
         serviceScope.launch {
             try {
                 val db = OfflineMeshDatabase.get(applicationContext)
+                // Generous timeout (25s) so a locked/unattended phone far away or indoors
+                // can acquire a fresh GPS or balanced network/Wi-Fi fix.
                 val locationResult = LocationResolver.resolveLocation(
                     context = applicationContext,
                     db = db,
                     localDeviceId = localDevId,
-                    timeoutMs = 7000L
+                    timeoutMs = 25000L
                 )
 
                 val responsePayload = MeshProtocolParser.buildResponse(
@@ -76,14 +114,22 @@ class LocationDispatcherService : Service() {
                     ts = locationResult.timestamp
                 )
 
-                SmsSender.sendSms(
+                val sent = SmsSender.sendSms(
                     context = applicationContext,
                     destinationPhone = replyPhone,
                     message = responsePayload,
                     subId = subId
                 )
+                if (!sent) {
+                    Log.e(TAG, "Failed to send SMS location response to $replyPhone")
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Error processing location request for $requesterDevId", e)
             } finally {
-                cleanupAndStop()
+                if (activeRequests.decrementAndGet() <= 0) {
+                    activeRequests.set(0)
+                    cleanupAndStop(startId)
+                }
             }
         }
 
@@ -91,28 +137,44 @@ class LocationDispatcherService : Service() {
     }
 
     private fun acquireWakeLock() {
-        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK,
-            "OMT:LocationExecutionWakeLock"
-        ).apply {
-            acquire(25000L) // Hard fail-safe 25s limit
+        try {
+            if (wakeLock == null) {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                wakeLock = powerManager.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "OMT:LocationExecutionWakeLock"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            wakeLock?.acquire(60000L) // Hard fail-safe 60s limit
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to acquire WakeLock: ${e.message}")
         }
     }
 
-    private fun cleanupAndStop() {
+    private fun cleanupAndStop(startId: Int) {
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
             }
-        } catch (ignored: Exception) {
+        } catch (_: Exception) {
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (_: Exception) {
+        }
+        stopSelf(startId)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        try {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        } catch (_: Exception) {
+        }
         serviceScope.cancel()
     }
 
@@ -122,7 +184,7 @@ class LocationDispatcherService : Service() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             "Mesh Location Responder",
-            NotificationManager.IMPORTANCE_MIN
+            NotificationManager.IMPORTANCE_LOW
         ).apply {
             description = "Handles incoming offline family ping verification"
             setShowBadge(false)
@@ -136,8 +198,9 @@ class LocationDispatcherService : Service() {
             .setContentTitle("Processing Location Request")
             .setContentText("Responding to authorized family mesh query")
             .setSmallIcon(android.R.drawable.ic_menu_mylocation)
-            .setPriority(NotificationCompat.PRIORITY_MIN)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setOngoing(true)
             .build()
     }
 }

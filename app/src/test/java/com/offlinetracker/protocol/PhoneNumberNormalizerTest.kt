@@ -35,4 +35,11 @@ class PhoneNumberNormalizerTest {
         assertFalse(PhoneNumberNormalizer.matches("", "9812345678"))
         assertFalse(PhoneNumberNormalizer.matches("   ", "9812345678"))
     }
+
+    @Test
+    fun testNormalizerRejectsAlphanumericOrDigitlessSenders() {
+        assertFalse(PhoneNumberNormalizer.matches("CARRIER", "ALERT"))
+        assertFalse(PhoneNumberNormalizer.matches("+", "+++"))
+        assertFalse(PhoneNumberNormalizer.matches("NTC", "NCELL"))
+    }
 }

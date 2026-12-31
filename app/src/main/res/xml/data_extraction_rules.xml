@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <include domain="database" path="offline_mesh_tracker.db" />
-        <include domain="sharedpref" path="." />
+        <exclude domain="database" path="offline_mesh_tracker.db" />
+        <exclude domain="database" path="offline_mesh_tracker.db-wal" />
+        <exclude domain="database" path="offline_mesh_tracker.db-shm" />
     </cloud-backup>
     <device-transfer>
-        <include domain="database" path="offline_mesh_tracker.db" />
-        <include domain="sharedpref" path="." />
+        <exclude domain="database" path="offline_mesh_tracker.db" />
+        <exclude domain="database" path="offline_mesh_tracker.db-wal" />
+        <exclude domain="database" path="offline_mesh_tracker.db-shm" />
     </device-transfer>
 </data-extraction-rules>

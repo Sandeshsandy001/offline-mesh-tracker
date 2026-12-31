@@ -27,10 +27,10 @@ import com.offlinetracker.protocol.QrPairingData
 import com.offlinetracker.util.PermanentReliabilityHelper
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FamilyDashboardScreen(
     viewModel: DashboardViewModel,
@@ -42,17 +42,35 @@ fun FamilyDashboardScreen(
     val localDevice by viewModel.localDevice.collectAsState()
     val familyId by viewModel.familyId.collectAsState()
     val authKey by viewModel.authKey.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        viewModel.statusMessages.collect { message ->
+            snackbarHostState.showSnackbar(
+                message = message,
+                duration = SnackbarDuration.Short
+            )
+        }
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     var isBatteryIgnored by remember { mutableStateOf(PermanentReliabilityHelper.isBatteryOptimizationIgnored(context)) }
     var hasBgLocation by remember { mutableStateOf(PermanentReliabilityHelper.hasBackgroundLocation(context)) }
+    var hasSmsPerms by remember { mutableStateOf(PermanentReliabilityHelper.hasSmsPermissions(context)) }
+    var isLocationOn by remember { mutableStateOf(PermanentReliabilityHelper.isLocationEnabled(context)) }
+    var isAutoRevokeOff by remember { mutableStateOf(PermanentReliabilityHelper.isAutoRevokeWhitelisted(context)) }
     var showReliabilityBanner by remember { mutableStateOf(true) }
+
+    val needsReliabilityAction = !isBatteryIgnored || !hasBgLocation || !hasSmsPerms || !isLocationOn || !isAutoRevokeOff
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isBatteryIgnored = PermanentReliabilityHelper.isBatteryOptimizationIgnored(context)
                 hasBgLocation = PermanentReliabilityHelper.hasBackgroundLocation(context)
+                hasSmsPerms = PermanentReliabilityHelper.hasSmsPermissions(context)
+                isLocationOn = PermanentReliabilityHelper.isLocationEnabled(context)
+                isAutoRevokeOff = PermanentReliabilityHelper.isAutoRevokeWhitelisted(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -65,6 +83,7 @@ fun FamilyDashboardScreen(
     var showQrDialog by remember { mutableStateOf(false) }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
@@ -109,15 +128,23 @@ fun FamilyDashboardScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     modifier = Modifier.padding(16.dp)
                 ) {
-                    if (showReliabilityBanner && (!isBatteryIgnored || !hasBgLocation)) {
+                    if (showReliabilityBanner && needsReliabilityAction) {
                         ReliabilityBanner(
                             isBatteryIgnored = isBatteryIgnored,
                             hasBgLocation = hasBgLocation,
+                            hasSmsPerms = hasSmsPerms,
+                            isLocationOn = isLocationOn,
+                            isAutoRevokeOff = isAutoRevokeOff,
                             onFixBattery = { PermanentReliabilityHelper.requestIgnoreBatteryOptimization(context) },
                             onFixLocation = {
                                 (context as? MainActivity)?.requestBackgroundLocation()
                                     ?: PermanentReliabilityHelper.openAppDetailsSettings(context)
                             },
+                            onFixSms = {
+                                (context as? MainActivity)?.requestSmsPermissions()
+                                    ?: PermanentReliabilityHelper.openAppDetailsSettings(context)
+                            },
+                            onEnableLocation = { PermanentReliabilityHelper.openLocationSettings(context) },
                             onOpenSettings = { PermanentReliabilityHelper.openUnusedAppRestrictionsSettings(context) },
                             onDismiss = { showReliabilityBanner = false }
                         )
@@ -151,16 +178,24 @@ fun FamilyDashboardScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                if (showReliabilityBanner && (!isBatteryIgnored || !hasBgLocation)) {
+                if (showReliabilityBanner && needsReliabilityAction) {
                     item(key = "reliability_banner") {
                         ReliabilityBanner(
                             isBatteryIgnored = isBatteryIgnored,
                             hasBgLocation = hasBgLocation,
+                            hasSmsPerms = hasSmsPerms,
+                            isLocationOn = isLocationOn,
+                            isAutoRevokeOff = isAutoRevokeOff,
                             onFixBattery = { PermanentReliabilityHelper.requestIgnoreBatteryOptimization(context) },
                             onFixLocation = {
                                 (context as? MainActivity)?.requestBackgroundLocation()
                                     ?: PermanentReliabilityHelper.openAppDetailsSettings(context)
                             },
+                            onFixSms = {
+                                (context as? MainActivity)?.requestSmsPermissions()
+                                    ?: PermanentReliabilityHelper.openAppDetailsSettings(context)
+                            },
+                            onEnableLocation = { PermanentReliabilityHelper.openLocationSettings(context) },
                             onOpenSettings = { PermanentReliabilityHelper.openUnusedAppRestrictionsSettings(context) },
                             onDismiss = { showReliabilityBanner = false }
                         )
@@ -195,9 +230,10 @@ fun FamilyDashboardScreen(
             )
         }
 
-        if (showQrDialog && localDevice != null) {
+        val currentLocal = localDevice
+        if (showQrDialog && currentLocal != null) {
             ShowQrDialog(
-                localDevice = localDevice!!,
+                localDevice = currentLocal,
                 familyId = familyId,
                 authKey = authKey,
                 onDismiss = { showQrDialog = false }
@@ -372,14 +408,22 @@ fun FamilyMemberCard(
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Medium
                         )
+                        val accText = member.accuracyMeters?.let { "Accuracy: ${it.toInt()}m" } ?: "Accuracy: N/A"
                         Text(
-                            text = "Accuracy: ${member.accuracyMeters?.toInt()}m • $timeSpan",
+                            text = "$accText • $timeSpan",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
             } else if (isLocationDisabled) {
+                val timeSpan = member.lastSeenTimestamp?.let {
+                    DateUtils.getRelativeTimeSpanString(
+                        it,
+                        System.currentTimeMillis(),
+                        DateUtils.MINUTE_IN_MILLIS
+                    )
+                }
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Icon(
                         Icons.Default.LocationDisabled,
@@ -390,13 +434,15 @@ fun FamilyMemberCard(
                     Spacer(modifier = Modifier.width(6.dp))
                     Column {
                         Text(
-                            text = "Location is turned OFF on device",
+                            text = "No GPS fix available (Location OFF)",
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.error
                         )
+                        val batLabel = member.batteryPercent?.takeIf { it >= 0 }?.let { "$it%" } ?: "N/A"
+                        val timeSuffix = timeSpan?.let { " • $it" } ?: ""
                         Text(
-                            text = "Phone received ping (Battery: ${member.batteryPercent ?: "?"}%), but its GPS toggle is disabled.",
+                            text = "Phone replied (Battery: $batLabel)$timeSuffix",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -708,12 +754,18 @@ fun AddDeviceDialog(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ReliabilityBanner(
     isBatteryIgnored: Boolean,
     hasBgLocation: Boolean,
+    hasSmsPerms: Boolean,
+    isLocationOn: Boolean,
+    isAutoRevokeOff: Boolean,
     onFixBattery: () -> Unit,
     onFixLocation: () -> Unit,
+    onFixSms: () -> Unit,
+    onEnableLocation: () -> Unit,
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit
 ) {
@@ -749,16 +801,38 @@ fun ReliabilityBanner(
                 }
             }
             Text(
-                "To ensure this device replies even if the app hasn't been opened for 1 month or 1 year, complete these 1-time settings:",
+                "Complete these 1-time settings so this phone replies even while locked or unused for months:",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (!hasSmsPerms) {
+                    Button(
+                        onClick = onFixSms,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Allow SMS", fontSize = 12.sp)
+                    }
+                }
+                if (!isLocationOn) {
+                    Button(
+                        onClick = onEnableLocation,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Turn On GPS", fontSize = 12.sp)
+                    }
+                }
                 if (!isBatteryIgnored) {
                     Button(
                         onClick = onFixBattery,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
+                        modifier = Modifier.height(34.dp)
                     ) {
                         Text("No Battery Sleep", fontSize = 12.sp)
                     }
@@ -767,17 +841,19 @@ fun ReliabilityBanner(
                     Button(
                         onClick = onFixLocation,
                         contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                        modifier = Modifier.height(32.dp)
+                        modifier = Modifier.height(34.dp)
                     ) {
                         Text("Always Allow GPS", fontSize = 12.sp)
                     }
                 }
-                OutlinedButton(
-                    onClick = onOpenSettings,
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                    modifier = Modifier.height(32.dp)
-                ) {
-                    Text("Auto-Revoke Off", fontSize = 12.sp)
+                if (!isAutoRevokeOff) {
+                    OutlinedButton(
+                        onClick = onOpenSettings,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text("Auto-Revoke Off", fontSize = 12.sp)
+                    }
                 }
             }
         }

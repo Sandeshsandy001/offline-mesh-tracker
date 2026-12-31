@@ -7,6 +7,7 @@ import android.os.PowerManager
 import android.provider.Telephony
 import android.telephony.SubscriptionManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.offlinetracker.data.local.FamilyDeviceEntity
 import com.offlinetracker.data.local.LocationLogEntity
 import com.offlinetracker.data.local.OfflineMeshDatabase
@@ -15,6 +16,7 @@ import com.offlinetracker.protocol.MeshMessage
 import com.offlinetracker.protocol.MeshProtocolParser
 import com.offlinetracker.protocol.PhoneNumberNormalizer
 import com.offlinetracker.protocol.SmsSender
+import com.offlinetracker.service.LocationDispatcherService
 import com.offlinetracker.service.LocationResolver
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -30,7 +32,17 @@ class SmsTriggerReceiver : BroadcastReceiver() {
         if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
 
         val messages = Telephony.Sms.Intents.getMessagesFromIntent(intent)
-        if (messages.isEmpty()) return
+        if (messages.isNullOrEmpty()) return
+
+        // Reassemble multipart SMS PDUs grouped by originating sender address
+        val reassembledMessages = MeshProtocolParser.reassembleParts(
+            messages.map { it.originatingAddress to it.messageBody }
+        )
+        if (reassembledMessages.isEmpty()) return
+
+        val subId = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1).let { id ->
+            if (id != -1) id else intent.getIntExtra("subscription", -1)
+        }
 
         val pendingResult = goAsync()
         val powerManager = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -38,35 +50,37 @@ class SmsTriggerReceiver : BroadcastReceiver() {
             PowerManager.PARTIAL_WAKE_LOCK,
             "OMT:SmsTriggerReceiverWakeLock"
         )?.apply {
+            setReferenceCounted(false)
             acquire(20000L) // 20s safety limit
         }
 
+        val appContext = context.applicationContext
         CoroutineScope(Dispatchers.IO).launch {
             try {
-                val db = OfflineMeshDatabase.get(context)
-                val expectedFamilyId = db.appConfigDao().get("FAMILY_GROUP_ID") ?: return@launch
-                val expectedAuthKey = db.appConfigDao().get("AUTH_KEY") ?: return@launch
-                val localDevice = db.familyDeviceDao().getLocalDevice() ?: return@launch
-                val allDevices = db.familyDeviceDao().getAll()
+                val db = OfflineMeshDatabase.get(appContext)
+                val expectedFamilyId = db.appConfigDao().get("FAMILY_GROUP_ID")
+                val expectedAuthKey = db.appConfigDao().get("AUTH_KEY")
+                val localDevice = db.familyDeviceDao().getLocalDevice()
 
-                for (sms in messages) {
-                    val rawSender = sms.originatingAddress ?: continue
-                    val body = sms.messageBody ?: continue
-                    val subId = intent.getIntExtra(SubscriptionManager.EXTRA_SUBSCRIPTION_INDEX, -1).let { id ->
-                        if (id != -1) id else intent.getIntExtra("subscription", -1)
-                    }
+                if (expectedFamilyId.isNullOrBlank() || expectedAuthKey.isNullOrBlank() || localDevice == null) {
+                    Log.w(TAG, "Mesh node is not fully configured yet; ignoring incoming SMS.")
+                    return@launch
+                }
 
+                for ((rawSender, body) in reassembledMessages) {
                     val parsed = MeshProtocolParser.parse(body) ?: continue
                     Log.d(TAG, "Parsed mesh packet: ${parsed.javaClass.simpleName} from $rawSender")
 
+                    // Refresh device list for each message so earlier inserts are visible
+                    val allDevices = db.familyDeviceDao().getAll()
+
                     when (parsed) {
                         is MeshMessage.Request -> {
-                            // Verify Group, Target Device, and Cryptographic Shared Secret
-                            if (parsed.familyId != expectedFamilyId) {
+                            if (!parsed.familyId.equals(expectedFamilyId, ignoreCase = true)) {
                                 Log.w(TAG, "Family ID mismatch: expected $expectedFamilyId, got ${parsed.familyId}")
                                 continue
                             }
-                            if (parsed.toDeviceId != localDevice.deviceId) {
+                            if (!parsed.toDeviceId.equals(localDevice.deviceId, ignoreCase = true)) {
                                 Log.d(TAG, "Target device ID mismatch: expected ${localDevice.deviceId}, got ${parsed.toDeviceId}")
                                 continue
                             }
@@ -75,65 +89,58 @@ class SmsTriggerReceiver : BroadcastReceiver() {
                                 continue
                             }
 
-                            // Auto-register or update peer device in local list if not already saved
-                            val existingSender = allDevices.find {
-                                it.deviceId == parsed.fromDeviceId || PhoneNumberNormalizer.matches(it.phoneNumber, rawSender)
-                            }
-                            if (existingSender == null) {
-                                val safeId = if (parsed.fromDeviceId.equals(localDevice.deviceId, ignoreCase = true)) {
-                                    DeviceIdGenerator.resolveConflict(parsed.fromDeviceId, allDevices.map { it.deviceId })
-                                } else {
-                                    parsed.fromDeviceId
-                                }
-                                db.familyDeviceDao().insertOrUpdate(
-                                    FamilyDeviceEntity(
-                                        deviceId = safeId,
-                                        displayName = "Device $safeId",
-                                        phoneNumber = rawSender,
-                                        isLocalDevice = false
-                                    )
-                                )
-                                Log.d(TAG, "Auto-discovered new family device: $safeId ($rawSender)")
-                            } else if (!existingSender.isLocalDevice && existingSender.phoneNumber.isBlank()) {
-                                db.familyDeviceDao().insertOrUpdate(
-                                    existingSender.copy(phoneNumber = rawSender)
-                                )
-                            }
+                            // Auto-register or update peer device phone number if missing
+                            autoRegisterPeerIfNeeded(db, allDevices, localDevice.deviceId, parsed.fromDeviceId, rawSender)
 
-                            // Acquire location using multi-tier fallback (Fused GPS -> Play Services cache -> Native LocationManager -> DB)
-                            val locationResult = LocationResolver.resolveLocation(
-                                context = context,
-                                db = db,
-                                localDeviceId = localDevice.deviceId,
-                                timeoutMs = 7000L
-                            )
-
-                            // Construct and dispatch response packet
-                            val responsePayload = MeshProtocolParser.buildResponse(
+                            // Primary path: launch Foreground Service (type="location") so cold GPS fixes
+                            // have up to 25-30s even while screen is locked, without hitting BroadcastReceiver 10s ANR limit.
+                            val serviceStarted = tryStartLocationService(
+                                context = appContext,
+                                replyPhone = rawSender,
+                                requesterDevId = parsed.fromDeviceId,
+                                localDevId = localDevice.deviceId,
                                 familyId = expectedFamilyId,
-                                from = localDevice.deviceId,
-                                to = parsed.fromDeviceId,
-                                lat = locationResult.latitude,
-                                lon = locationResult.longitude,
-                                acc = locationResult.accuracy,
-                                bat = locationResult.batteryPercent,
-                                ts = locationResult.timestamp
-                            )
-
-                            // Dispatch reply SMS directly to the originating network address
-                            SmsSender.sendSms(
-                                context = context,
-                                destinationPhone = rawSender,
-                                message = responsePayload,
                                 subId = subId
                             )
+
+                            // Fallback path: if Android blocks starting the FGS from background,
+                            // resolve location inline with a fast timeout inside goAsync() so the request is never silently dropped.
+                            if (!serviceStarted) {
+                                Log.w(TAG, "Falling back to inline location resolution for ${parsed.fromDeviceId}")
+                                val locationResult = LocationResolver.resolveLocation(
+                                    context = appContext,
+                                    db = db,
+                                    localDeviceId = localDevice.deviceId,
+                                    timeoutMs = 7500L
+                                )
+
+                                val responsePayload = MeshProtocolParser.buildResponse(
+                                    familyId = expectedFamilyId,
+                                    from = localDevice.deviceId,
+                                    to = parsed.fromDeviceId,
+                                    lat = locationResult.latitude,
+                                    lon = locationResult.longitude,
+                                    acc = locationResult.accuracy,
+                                    bat = locationResult.batteryPercent,
+                                    ts = locationResult.timestamp
+                                )
+
+                                val sent = SmsSender.sendSms(
+                                    context = appContext,
+                                    destinationPhone = rawSender,
+                                    message = responsePayload,
+                                    subId = subId
+                                )
+                                if (!sent) {
+                                    Log.e(TAG, "Inline fallback failed to send SMS response to $rawSender")
+                                }
+                            }
                         }
 
                         is MeshMessage.Response -> {
-                            if (parsed.familyId != expectedFamilyId) continue
-                            if (parsed.toDeviceId != localDevice.deviceId) continue
+                            if (!parsed.familyId.equals(expectedFamilyId, ignoreCase = true)) continue
+                            if (!parsed.toDeviceId.equals(localDevice.deviceId, ignoreCase = true)) continue
 
-                            // Persist incoming coordinates
                             db.locationLogDao().insertLog(
                                 LocationLogEntity(
                                     deviceId = parsed.fromDeviceId,
@@ -146,25 +153,7 @@ class SmsTriggerReceiver : BroadcastReceiver() {
                             )
                             Log.d(TAG, "Persisted location response for ${parsed.fromDeviceId}")
 
-                            // Auto-register peer device if missing
-                            val existingPeer = allDevices.find {
-                                it.deviceId == parsed.fromDeviceId || PhoneNumberNormalizer.matches(it.phoneNumber, rawSender)
-                            }
-                            if (existingPeer == null) {
-                                val safeId = if (parsed.fromDeviceId.equals(localDevice.deviceId, ignoreCase = true)) {
-                                    DeviceIdGenerator.resolveConflict(parsed.fromDeviceId, allDevices.map { it.deviceId })
-                                } else {
-                                    parsed.fromDeviceId
-                                }
-                                db.familyDeviceDao().insertOrUpdate(
-                                    FamilyDeviceEntity(
-                                        deviceId = safeId,
-                                        displayName = "Device $safeId",
-                                        phoneNumber = rawSender,
-                                        isLocalDevice = false
-                                    )
-                                )
-                            }
+                            autoRegisterPeerIfNeeded(db, allDevices, localDevice.deviceId, parsed.fromDeviceId, rawSender)
                         }
                     }
                 }
@@ -175,9 +164,66 @@ class SmsTriggerReceiver : BroadcastReceiver() {
                     if (wakeLock?.isHeld == true) {
                         wakeLock.release()
                     }
-                } catch (ignored: Exception) {}
+                } catch (_: Exception) {}
                 pendingResult.finish()
             }
+        }
+    }
+
+    private suspend fun autoRegisterPeerIfNeeded(
+        db: OfflineMeshDatabase,
+        allDevices: List<FamilyDeviceEntity>,
+        localDeviceId: String,
+        peerDeviceId: String,
+        rawSender: String
+    ) {
+        val existing = allDevices.find {
+            it.deviceId.equals(peerDeviceId, ignoreCase = true) ||
+                PhoneNumberNormalizer.matches(it.phoneNumber, rawSender)
+        }
+        if (existing == null) {
+            val safeId = if (peerDeviceId.equals(localDeviceId, ignoreCase = true)) {
+                DeviceIdGenerator.resolveConflict(peerDeviceId, allDevices.map { it.deviceId })
+            } else {
+                peerDeviceId
+            }
+            db.familyDeviceDao().insertOrUpdate(
+                FamilyDeviceEntity(
+                    deviceId = safeId,
+                    displayName = "Device $safeId",
+                    phoneNumber = SmsSender.sanitizePhoneNumber(rawSender).ifBlank { rawSender },
+                    isLocalDevice = false
+                )
+            )
+            Log.d(TAG, "Auto-discovered new family device: $safeId ($rawSender)")
+        } else if (!existing.isLocalDevice && existing.phoneNumber.isBlank()) {
+            db.familyDeviceDao().insertOrUpdate(
+                existing.copy(phoneNumber = SmsSender.sanitizePhoneNumber(rawSender).ifBlank { rawSender })
+            )
+        }
+    }
+
+    private fun tryStartLocationService(
+        context: Context,
+        replyPhone: String,
+        requesterDevId: String,
+        localDevId: String,
+        familyId: String,
+        subId: Int
+    ): Boolean {
+        return try {
+            val serviceIntent = Intent(context, LocationDispatcherService::class.java).apply {
+                putExtra(LocationDispatcherService.EXTRA_REPLY_PHONE, replyPhone)
+                putExtra(LocationDispatcherService.EXTRA_REQ_DEV_ID, requesterDevId)
+                putExtra(LocationDispatcherService.EXTRA_LOCAL_DEV_ID, localDevId)
+                putExtra(LocationDispatcherService.EXTRA_FAMILY_ID, familyId)
+                putExtra(LocationDispatcherService.EXTRA_SUB_ID, subId)
+            }
+            ContextCompat.startForegroundService(context, serviceIntent)
+            true
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not start LocationDispatcherService: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 }

@@ -1,14 +1,16 @@
 package com.offlinetracker.data.repository
 
+import androidx.room.withTransaction
 import com.offlinetracker.data.local.AppConfigEntity
 import com.offlinetracker.data.local.FamilyDeviceEntity
 import com.offlinetracker.data.local.LocationLogEntity
 import com.offlinetracker.data.local.OfflineMeshDatabase
+import com.offlinetracker.protocol.SmsSender
 import kotlinx.coroutines.flow.Flow
+import java.util.Locale
 
 class TrackerRepository(private val database: OfflineMeshDatabase) {
 
-    // Config Keys
     companion object {
         const val KEY_FAMILY_GROUP_ID = "FAMILY_GROUP_ID"
         const val KEY_AUTH_KEY = "AUTH_KEY"
@@ -58,21 +60,30 @@ class TrackerRepository(private val database: OfflineMeshDatabase) {
         localDisplayName: String,
         localPhoneNumber: String
     ) {
-        setConfig(KEY_FAMILY_GROUP_ID, groupId.trim().uppercase())
-        setConfig(KEY_AUTH_KEY, authKey.trim())
-        setConfig(KEY_INITIAL_SETUP_DONE, "true")
+        val cleanGroupId = groupId.trim().uppercase(Locale.US)
+        val cleanAuthKey = authKey.trim()
+        val cleanLocalId = localDeviceId.trim().uppercase(Locale.US)
+        val cleanName = localDisplayName.trim()
+        val cleanPhone = SmsSender.sanitizePhoneNumber(localPhoneNumber)
 
-        val oldLocal = getLocalDevice()
-        if (oldLocal != null && oldLocal.deviceId != localDeviceId.trim().uppercase()) {
-            deleteDeviceById(oldLocal.deviceId)
+        database.withTransaction {
+            val oldLocal = getLocalDevice()
+            if (oldLocal != null && oldLocal.deviceId != cleanLocalId) {
+                deleteDeviceById(oldLocal.deviceId)
+            }
+
+            val localDevice = FamilyDeviceEntity(
+                deviceId = cleanLocalId,
+                displayName = cleanName,
+                phoneNumber = cleanPhone,
+                isLocalDevice = true
+            )
+            insertOrUpdateDevice(localDevice)
+
+            setConfig(KEY_FAMILY_GROUP_ID, cleanGroupId)
+            setConfig(KEY_AUTH_KEY, cleanAuthKey)
+            // Mark setup complete last so partial failures never leave app in an unconfigured "done" state
+            setConfig(KEY_INITIAL_SETUP_DONE, "true")
         }
-
-        val localDevice = FamilyDeviceEntity(
-            deviceId = localDeviceId.trim().uppercase(),
-            displayName = localDisplayName.trim(),
-            phoneNumber = com.offlinetracker.protocol.SmsSender.sanitizePhoneNumber(localPhoneNumber),
-            isLocalDevice = true
-        )
-        insertOrUpdateDevice(localDevice)
     }
 }

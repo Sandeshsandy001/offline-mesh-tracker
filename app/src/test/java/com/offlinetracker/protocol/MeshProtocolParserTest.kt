@@ -68,5 +68,37 @@ class MeshProtocolParserTest {
         assertNull(MeshProtocolParser.parse("FAM_01|TYPE:REQ"))
         assertNull(MeshProtocolParser.parse("FAM_01|TYPE:UNKNOWN|FROM:D1|TO:D2"))
         assertNull(MeshProtocolParser.parse("FAM_01|TYPE:RESP|FROM:D1|TO:D2|LAT:invalid|LON:84.4"))
+        assertNull(MeshProtocolParser.parse("FAM_01|TYPE:RESP|FROM:D1|TO:D2|LAT:95.0|LON:84.4"))
+        assertNull(MeshProtocolParser.parse("FAM_01|TYPE:RESP|FROM:D1|TO:D2|LAT:27.0|LON:190.0"))
+        assertNull(MeshProtocolParser.parse("|TYPE:REQ|FROM:D1|TO:D2|AUTH:KEY"))
+        assertNull(MeshProtocolParser.parse("FAM_01|TYPE:REQ|FROM:D1|TO:D2|AUTH:"))
+    }
+
+    @Test
+    fun testReassembleMultipartSmsBySender() {
+        val parts = listOf(
+            "+9779812345678" to "FAM_01|TYPE:RESP|FROM:DEV_MOM|TO:DEV_ME|",
+            "+9779800000000" to "FAM_01|TYPE:REQ|FROM:DEV_DAD|TO:DEV_ME|AUTH:KEY123",
+            "+9779812345678" to "LAT:27.678412|LON:84.431290|ACC:10|BAT:85|TS:1725201300000"
+        )
+        val reassembled = MeshProtocolParser.reassembleParts(parts)
+        assertEquals(2, reassembled.size)
+
+        val momMsg = MeshProtocolParser.parse(reassembled[0].second)
+        assertTrue(momMsg is MeshMessage.Response)
+        val resp = momMsg as MeshMessage.Response
+        assertEquals("DEV_MOM", resp.fromDeviceId)
+        assertEquals(27.678412, resp.latitude, 0.000001)
+
+        val dadMsg = MeshProtocolParser.parse(reassembled[1].second)
+        assertTrue(dadMsg is MeshMessage.Request)
+        assertEquals("DEV_DAD", (dadMsg as MeshMessage.Request).fromDeviceId)
+    }
+
+    @Test
+    fun testSanitizeFieldStripsDelimitersAndNewlines() {
+        assertEquals("FAM_01EVIL", MeshProtocolParser.sanitizeField(" FAM_01|EVIL\r\n "))
+        val req = MeshProtocolParser.buildRequest("FAM|01", "DEV_1", "DEV_2", "K|EY")
+        assertEquals("FAM01|TYPE:REQ|FROM:DEV_1|TO:DEV_2|AUTH:KEY", req)
     }
 }

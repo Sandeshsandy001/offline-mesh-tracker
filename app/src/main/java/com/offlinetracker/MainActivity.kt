@@ -11,8 +11,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.offlinetracker.data.local.OfflineMeshDatabase
 import com.offlinetracker.ui.dashboard.DashboardViewModel
@@ -35,16 +38,34 @@ class MainActivity : ComponentActivity() {
     private val backgroundLocationLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
-        // Background location result handled
+        // UI re-checks permission status automatically in ON_RESUME
     }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
-    ) { _ ->
-        checkBackgroundLocationPermission()
+    ) { results ->
+        val fineGranted = results[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (fineGranted) {
+            checkBackgroundLocationPermission()
+        }
     }
 
     fun requestBackgroundLocation() {
+        val hasFine = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasFine && !hasCoarse) {
+            requestRequiredPermissions()
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val hasBg = ContextCompat.checkSelfPermission(
                 this,
@@ -53,6 +74,18 @@ class MainActivity : ComponentActivity() {
             if (!hasBg) {
                 backgroundLocationLauncher.launch(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
             }
+        }
+    }
+
+    fun requestSmsPermissions() {
+        val needed = listOf(
+            Manifest.permission.RECEIVE_SMS,
+            Manifest.permission.SEND_SMS
+        ).filter {
+            ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
+        }
+        if (needed.isNotEmpty()) {
+            permissionLauncher.launch(needed.toTypedArray())
         }
     }
 
@@ -77,6 +110,16 @@ class MainActivity : ComponentActivity() {
         requestRequiredPermissions()
 
         val db = OfflineMeshDatabase.get(applicationContext)
+        val viewModelFactory = object : ViewModelProvider.Factory {
+            @Suppress("UNCHECKED_CAST")
+            override fun <T : ViewModel> create(modelClass: Class<T>): T {
+                return when {
+                    modelClass.isAssignableFrom(OnboardingViewModel::class.java) -> OnboardingViewModel(db) as T
+                    modelClass.isAssignableFrom(DashboardViewModel::class.java) -> DashboardViewModel(db) as T
+                    else -> throw IllegalArgumentException("Unknown ViewModel class: ${modelClass.name}")
+                }
+            }
+        }
 
         setContent {
             OfflineTrackerTheme {
@@ -84,13 +127,16 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    var currentScreen by remember { mutableStateOf(AppScreen.Loading) }
+                    var currentScreenName by rememberSaveable { mutableStateOf(AppScreen.Loading.name) }
+                    val currentScreen = AppScreen.valueOf(currentScreenName)
 
                     LaunchedEffect(Unit) {
-                        val done = withContext(Dispatchers.IO) {
-                            db.appConfigDao().get("INITIAL_SETUP_DONE") == "true"
+                        if (currentScreen == AppScreen.Loading) {
+                            val done = withContext(Dispatchers.IO) {
+                                db.appConfigDao().get("INITIAL_SETUP_DONE") == "true"
+                            }
+                            currentScreenName = if (done) AppScreen.Dashboard.name else AppScreen.Onboarding.name
                         }
-                        currentScreen = if (done) AppScreen.Dashboard else AppScreen.Onboarding
                     }
 
                     when (currentScreen) {
@@ -98,27 +144,36 @@ class MainActivity : ComponentActivity() {
                             // Loading state
                         }
                         AppScreen.Onboarding -> {
-                            val onboardingViewModel = remember { OnboardingViewModel(db) }
+                            val onboardingViewModel: OnboardingViewModel = viewModel(
+                                key = "onboarding",
+                                factory = viewModelFactory
+                            )
                             OnboardingScreen(
                                 viewModel = onboardingViewModel,
                                 isSettingsMode = false,
-                                onSetupComplete = { currentScreen = AppScreen.Dashboard }
+                                onSetupComplete = { currentScreenName = AppScreen.Dashboard.name }
                             )
                         }
                         AppScreen.Dashboard -> {
-                            val dashboardViewModel = remember { DashboardViewModel(db) }
+                            val dashboardViewModel: DashboardViewModel = viewModel(
+                                key = "dashboard",
+                                factory = viewModelFactory
+                            )
                             FamilyDashboardScreen(
                                 viewModel = dashboardViewModel,
-                                onNavigateToSettings = { currentScreen = AppScreen.Settings }
+                                onNavigateToSettings = { currentScreenName = AppScreen.Settings.name }
                             )
                         }
                         AppScreen.Settings -> {
-                            val settingsViewModel = remember { OnboardingViewModel(db) }
+                            val settingsViewModel: OnboardingViewModel = viewModel(
+                                key = "settings",
+                                factory = viewModelFactory
+                            )
                             OnboardingScreen(
                                 viewModel = settingsViewModel,
                                 isSettingsMode = true,
-                                onSetupComplete = { currentScreen = AppScreen.Dashboard },
-                                onCancel = { currentScreen = AppScreen.Dashboard }
+                                onSetupComplete = { currentScreenName = AppScreen.Dashboard.name },
+                                onCancel = { currentScreenName = AppScreen.Dashboard.name }
                             )
                         }
                     }

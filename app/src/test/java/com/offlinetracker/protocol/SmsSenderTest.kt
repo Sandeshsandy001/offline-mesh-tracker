@@ -23,5 +23,7 @@ class SmsSenderTest {
         assertEquals("", SmsSender.sanitizePhoneNumber(null))
         assertEquals("", SmsSender.sanitizePhoneNumber(""))
         assertEquals("", SmsSender.sanitizePhoneNumber("   "))
+        assertEquals("", SmsSender.sanitizePhoneNumber("+"))
+        assertEquals("", SmsSender.sanitizePhoneNumber("+- ()"))
     }
 }

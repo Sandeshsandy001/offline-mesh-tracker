@@ -20,7 +20,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import com.offlinetracker.MainActivity
 import com.offlinetracker.util.PermanentReliabilityHelper
 
@@ -43,12 +43,18 @@ fun OnboardingScreen(
 
     var isBatteryIgnored by remember { mutableStateOf(PermanentReliabilityHelper.isBatteryOptimizationIgnored(context)) }
     var hasBgLocation by remember { mutableStateOf(PermanentReliabilityHelper.hasBackgroundLocation(context)) }
+    var hasSmsPerms by remember { mutableStateOf(PermanentReliabilityHelper.hasSmsPermissions(context)) }
+    var isLocationOn by remember { mutableStateOf(PermanentReliabilityHelper.isLocationEnabled(context)) }
+    var isAutoRevokeOff by remember { mutableStateOf(PermanentReliabilityHelper.isAutoRevokeWhitelisted(context)) }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 isBatteryIgnored = PermanentReliabilityHelper.isBatteryOptimizationIgnored(context)
                 hasBgLocation = PermanentReliabilityHelper.hasBackgroundLocation(context)
+                hasSmsPerms = PermanentReliabilityHelper.hasSmsPermissions(context)
+                isLocationOn = PermanentReliabilityHelper.isLocationEnabled(context)
+                isAutoRevokeOff = PermanentReliabilityHelper.isAutoRevokeWhitelisted(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -224,6 +230,25 @@ fun OnboardingScreen(
                     HorizontalDivider(modifier = Modifier.padding(vertical = 2.dp))
 
                     ReliabilityActionRow(
+                        title = "SMS Send & Receive",
+                        desc = "Required to receive location queries and send coordinates over cellular SMS.",
+                        isConfigured = hasSmsPerms,
+                        actionLabel = "Allow",
+                        onAction = {
+                            (context as? MainActivity)?.requestSmsPermissions()
+                                ?: PermanentReliabilityHelper.openAppDetailsSettings(context)
+                        }
+                    )
+
+                    ReliabilityActionRow(
+                        title = "Device Location (GPS)",
+                        desc = "Keep the phone's master Location toggle ON for fresh coordinates.",
+                        isConfigured = isLocationOn,
+                        actionLabel = "Turn On",
+                        onAction = { PermanentReliabilityHelper.openLocationSettings(context) }
+                    )
+
+                    ReliabilityActionRow(
                         title = "Battery: Unrestricted",
                         desc = "Prevents Android OEM deep sleep from killing background SMS receivers.",
                         isConfigured = isBatteryIgnored,
@@ -233,7 +258,7 @@ fun OnboardingScreen(
 
                     ReliabilityActionRow(
                         title = "Location: Allow all the time",
-                        desc = "Enables background GPS fixes when pings arrive with screen off.",
+                        desc = "Enables background GPS fixes when pings arrive with screen locked.",
                         isConfigured = hasBgLocation,
                         actionLabel = "Allow",
                         onAction = {
@@ -245,8 +270,8 @@ fun OnboardingScreen(
                     ReliabilityActionRow(
                         title = "Unused App Hibernation",
                         desc = "Turn off 'Pause app activity if unused' so Android never revokes permissions.",
-                        isConfigured = false,
-                        configuredLabel = "Settings",
+                        isConfigured = isAutoRevokeOff,
+                        configuredLabel = "Off",
                         actionLabel = "Configure",
                         onAction = { PermanentReliabilityHelper.openUnusedAppRestrictionsSettings(context) }
                     )

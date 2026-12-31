@@ -25,7 +25,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
@@ -40,6 +42,7 @@ import com.google.mlkit.vision.common.InputImage
 import com.offlinetracker.protocol.QrCodeHelper
 import com.offlinetracker.protocol.QrPairingData
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 @Composable
 fun QrScannerView(
@@ -147,7 +150,9 @@ private fun CameraPreview(
 ) {
     val lifecycleOwner = LocalLifecycleOwner.current
     val cameraExecutor = remember { Executors.newSingleThreadExecutor() }
-    var isScanned by remember { mutableStateOf(false) }
+    val isScanned = remember { AtomicBoolean(false) }
+    val isDisposed = remember { AtomicBoolean(false) }
+    var boundProvider by remember { mutableStateOf<ProcessCameraProvider?>(null) }
 
     val scanner = remember {
         val options = BarcodeScannerOptions.Builder()
@@ -158,6 +163,10 @@ private fun CameraPreview(
 
     DisposableEffect(Unit) {
         onDispose {
+            isDisposed.set(true)
+            try {
+                boundProvider?.unbindAll()
+            } catch (_: Exception) {}
             cameraExecutor.shutdown()
             scanner.close()
         }
@@ -169,7 +178,13 @@ private fun CameraPreview(
             val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
 
             cameraProviderFuture.addListener({
-                val cameraProvider = cameraProviderFuture.get()
+                if (isDisposed.get()) return@addListener
+                val cameraProvider = try {
+                    cameraProviderFuture.get()
+                } catch (_: Exception) {
+                    return@addListener
+                }
+                boundProvider = cameraProvider
                 val preview = Preview.Builder().build().also {
                     it.setSurfaceProvider(previewView.surfaceProvider)
                 }
@@ -179,7 +194,7 @@ private fun CameraPreview(
                     .build()
 
                 imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
-                    if (isScanned) {
+                    if (isScanned.get() || isDisposed.get()) {
                         imageProxy.close()
                         return@setAnalyzer
                     }
@@ -192,8 +207,7 @@ private fun CameraPreview(
                                 for (barcode in barcodes) {
                                     val raw = barcode.rawValue
                                     val parsed = QrCodeHelper.parseDeviceQr(raw)
-                                    if (parsed != null && !isScanned) {
-                                        isScanned = true
+                                    if (parsed != null && isScanned.compareAndSet(false, true)) {
                                         onQrScanned(parsed)
                                         break
                                     }
@@ -215,7 +229,7 @@ private fun CameraPreview(
                         preview,
                         imageAnalysis
                     )
-                } catch (ignored: Exception) {}
+                } catch (_: Exception) {}
             }, ContextCompat.getMainExecutor(ctx))
 
             previewView
@@ -237,7 +251,11 @@ private fun ScannerOverlay() {
         label = "line_offset"
     )
 
-    Canvas(modifier = Modifier.fillMaxSize()) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
+    ) {
         val scanBoxSize = size.width * 0.72f
         val left = (size.width - scanBoxSize) / 2f
         val top = (size.height - scanBoxSize) / 2f
